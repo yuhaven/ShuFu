@@ -30,6 +30,19 @@ def default_home() -> Path:
     return Path(override) if override else Path.home() / ".shufu"
 
 
+def home_can_be_directory(home: Path) -> bool:
+    """Return whether ``home`` is a directory or can be created as one."""
+
+    current = home
+    while True:
+        if current.exists():
+            return current.is_dir()
+        parent = current.parent
+        if parent == current:
+            return True
+        current = parent
+
+
 def is_loopback(host: str) -> bool:
     """Resolve a host and require every returned address to be loopback."""
 
@@ -298,17 +311,19 @@ def command_agent(args: argparse.Namespace) -> int:
 def command_doctor(args: argparse.Namespace) -> int:
     """Print a machine-readable local environment readiness report."""
 
+    home = Path(args.home).expanduser().resolve()
+    usable = home_can_be_directory(home)
     report = {
         "shufu": "0.4.0",
         "python": platform.python_version(),
         "system": platform.system(),
         "machine": platform.machine(),
-        "home": str(Path(args.home).expanduser().resolve()),
+        "home": str(home),
         "local_runtime": "echo ready; llama optional",
-        "status": "ready",
+        "status": "ready" if usable else "error",
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if usable else 1
 
 
 def command_discover(args: argparse.Namespace) -> int:
@@ -503,9 +518,8 @@ def main(argv: list[str] | None = None) -> int:
     except (
         ValueError,
         RuntimeError,
-        FileNotFoundError,
+        OSError,
         KeyError,
-        PermissionError,
         TypeError,
     ) as exc:
         parser.error(str(exc))
