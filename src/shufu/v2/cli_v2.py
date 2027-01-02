@@ -25,6 +25,14 @@ _UUID_RE = re.compile(
 _HEALTH_TIMEOUT = 0.2
 _CHAT_TIMEOUT = 180.0
 _JSON_TIMEOUT = 5.0
+GROK_BOT_PASTE = """请接入 ShuFu。
+1. 检查本机是否已有 shufu。没有就从 https://github.com/yuhaven/ShuFu 安装。
+2. 运行 shufu init 和 shufu doctor。
+3. 查找已在线的 ShuFu 节点，列出硬件和手机。
+4. 需要配对时，显示 6 位配对码，等我确认后再配对。
+5. 完成后告诉我已接上哪些设备，以及还缺哪一步。
+6. 之后我说 /shufu 或 shufu 开头的话，都交给本机 ShuFu，用来调用所有已连接设备的能力。
+"""
 
 
 class CliError(Exception):
@@ -441,6 +449,7 @@ def command_help() -> int:
                 "",
                 "常用命令：",
                 "  shufu init                 准备本机数据目录",
+                "  shufu paste                打印给 Grok Bot 的接入文字",
                 "  shufu \"现在室温多少\"        用一句话提问，回复会边生成边显示",
                 "  shufu memory               查看已记住的内容",
                 "  shufu memory forget 1      忘掉第 1 条记忆",
@@ -454,6 +463,11 @@ def command_help() -> int:
             ]
         )
     )
+    return 0
+
+
+def command_paste() -> int:
+    print(GROK_BOT_PASTE, end="")
     return 0
 
 
@@ -678,6 +692,10 @@ def dispatch(home: Path, args: list[str]) -> int:
         if len(args) > 1:
             raise CliError("init 不需要其他参数。", "直接运行 shufu init。", exit_code=2)
         return command_init(home)
+    if command == "paste":
+        if len(args) > 1:
+            raise CliError("paste 不需要其他参数。", "直接运行 shufu paste。", exit_code=2)
+        return command_paste()
     if command == "memory":
         return command_memory(home, args[1:])
     if command == "pair":
