@@ -1,4 +1,4 @@
-# ShuFu（鼠符）星期五
+# ShuFu（鼠符）
 
 ShuFu 是一个小型、可验证的开源模型运行、记忆中继和调用层。Windows 与 Linux 可以在本机运行星期五；Android 继续通过既有节点协议调用；ESP32 通过 ESP-IDF SDK 调用节点，不在 MCU 本地运行大语言模型。
 
