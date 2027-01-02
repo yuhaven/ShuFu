@@ -6,21 +6,15 @@ import os
 import platform
 import socket
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
-from .agent import AgentLimits, Tool, ToolRegistry
-from .agent_audit import JsonlAuditSink
-from .agent_lite import AgentLite, ApprovalRequest, RuntimePlanner
-from .client import ShuFuClient
-from .context import ContextBuilder
-from .discovery import DiscoveryResponder, discover_nodes, preferred_lan_address
-from .memory import MemoryStore
-from .node import ShuFuNode
-from .runtimes import EchoRuntime, LlamaCppRuntime, OpenAICompatibleRuntime, Runtime
-from .service import serve
-from .summary import SummaryStore
-from .types import InvokeRequest
+LEGACY_COMMANDS = frozenset(
+    {"run", "serve", "invoke", "sync", "doctor", "summary", "agent", "discover"}
+)
+LEGACY_MEMORY_COMMANDS = frozenset(
+    {"list", "messages", "export", "import", "add-artifact"}
+)
+V2_COMMANDS = frozenset({"init", "pair", "nodes", "approve", "reject"})
 
 
 def default_home() -> Path:
@@ -54,8 +48,10 @@ def is_loopback(host: str) -> bool:
         return False
 
 
-def build_runtime(args: argparse.Namespace) -> Runtime:
+def build_runtime(args: argparse.Namespace):
     """Construct the selected backend only after validating required options."""
+
+    from .runtimes import EchoRuntime, LlamaCppRuntime, OpenAICompatibleRuntime
 
     if args.runtime == "echo":
         return EchoRuntime()
@@ -82,6 +78,10 @@ def runtime_arguments(parser: argparse.ArgumentParser) -> None:
 
 def command_run(args: argparse.Namespace) -> int:
     """Run one prompt or an interactive local conversation."""
+
+    from .memory import MemoryStore
+    from .node import ShuFuNode
+    from .types import InvokeRequest
 
     memory = MemoryStore(args.home)
     node = ShuFuNode(build_runtime(args), memory)
@@ -119,6 +119,11 @@ def command_run(args: argparse.Namespace) -> int:
 def command_serve(args: argparse.Namespace) -> int:
     """Start a node while enforcing explicit consent for LAN exposure."""
 
+    from .discovery import DiscoveryResponder, preferred_lan_address
+    from .memory import MemoryStore
+    from .node import ShuFuNode
+    from .service import serve
+
     # Binding beyond loopback is a security boundary, not a convenience default.
     if not is_loopback(args.host) and not args.allow_lan:
         raise ValueError("Non-loopback host requires explicit --allow-lan")
@@ -148,6 +153,8 @@ def command_serve(args: argparse.Namespace) -> int:
 def command_invoke(args: argparse.Namespace) -> int:
     """Invoke an already running node and print only the generated text."""
 
+    from .client import ShuFuClient
+
     client = ShuFuClient(args.url, args.token)
     if args.stream:
         for event in client.invoke_stream(
@@ -174,6 +181,10 @@ def command_invoke(args: argparse.Namespace) -> int:
 def command_memory(args: argparse.Namespace) -> int:
     """Inspect, export, import, or attach files to portable memory."""
 
+    from dataclasses import asdict
+
+    from .memory import MemoryStore
+
     memory = MemoryStore(args.home)
     if args.memory_command == "list":
         print(json.dumps({"sessions": memory.sessions(), "artifacts": memory.artifacts(args.session)}, ensure_ascii=False, indent=2))
@@ -196,6 +207,11 @@ def command_memory(args: argparse.Namespace) -> int:
 
 def command_summary(args: argparse.Namespace) -> int:
     """Create and inspect provenance-verified derived summaries."""
+
+    from dataclasses import asdict
+
+    from .memory import MemoryStore
+    from .summary import SummaryStore
 
     memory = MemoryStore(args.home)
     store = SummaryStore(Path(args.home) / "derived", memory)
@@ -221,6 +237,15 @@ def command_summary(args: argparse.Namespace) -> int:
 
 def command_agent(args: argparse.Namespace) -> int:
     """Run one local, bounded Agent Lite task with explicit context selection."""
+
+    from dataclasses import asdict
+
+    from .agent import AgentLimits, Tool, ToolRegistry
+    from .agent_audit import JsonlAuditSink
+    from .agent_lite import AgentLite, ApprovalRequest, RuntimePlanner
+    from .context import ContextBuilder
+    from .memory import MemoryStore
+    from .summary import SummaryStore
 
     if args.runtime == "echo":
         raise ValueError("Agent Lite requires --runtime llama or --runtime openai")
@@ -329,6 +354,8 @@ def command_doctor(args: argparse.Namespace) -> int:
 def command_discover(args: argparse.Namespace) -> int:
     """Discover LAN nodes during a bounded UDP response window."""
 
+    from .discovery import discover_nodes
+
     nodes = discover_nodes(timeout=args.timeout, discovery_port=args.port)
     print(json.dumps([node.__dict__ for node in nodes], ensure_ascii=False, indent=2))
     return 0
@@ -336,6 +363,9 @@ def command_discover(args: argparse.Namespace) -> int:
 
 def command_sync(args: argparse.Namespace) -> int:
     """Synchronize memory with legacy v0.2 or dual-cursor v0.3 semantics."""
+
+    from .client import ShuFuClient
+    from .memory import MemoryStore
 
     client = ShuFuClient(args.url, args.token)
     memory = MemoryStore(args.home)
@@ -508,9 +538,43 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point; convert expected configuration failures into usage errors."""
+def positional_tokens(argv: list[str]) -> list[str]:
+    """Return non-flag arguments, skipping values that belong to ``--home``."""
 
+    tokens: list[str] = []
+    skip_next = False
+    for item in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if item == "--home":
+            skip_next = True
+            continue
+        if item.startswith("--home="):
+            continue
+        if item.startswith("-"):
+            continue
+        tokens.append(item)
+    return tokens
+
+
+def uses_v2_cli(argv: list[str]) -> bool:
+    """Route new Friday commands and natural language away from the legacy parser."""
+
+    tokens = positional_tokens(argv)
+    if not tokens:
+        return True
+    command = tokens[0]
+    if command in V2_COMMANDS:
+        return True
+    if command == "memory":
+        return not (len(tokens) >= 2 and tokens[1] in LEGACY_MEMORY_COMMANDS)
+    if command in LEGACY_COMMANDS:
+        return False
+    return True
+
+
+def _legacy_main(argv: list[str] | None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -524,3 +588,14 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         parser.error(str(exc))
         return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point; convert expected configuration failures into usage errors."""
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    if uses_v2_cli(args):
+        from .v2.cli_v2 import main as v2_main
+
+        return v2_main(args)
+    return _legacy_main(args)
