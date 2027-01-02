@@ -25,6 +25,7 @@ from shufu.v2.extensions import ExtensionManager
 from shufu.v2.friday_core import FridayCore, default_skills_dir, default_store_path
 from shufu.v2.http_api import build_compat_router, make_server
 from shufu.v2.models import ModelRouter
+from shufu.v2.node_duplex import DEFAULT_NODE_HOST, DEFAULT_NODE_PORT, NodeDuplexService
 from shufu.v2.store import StateStore
 
 DEFAULT_HOST = "127.0.0.1"
@@ -181,6 +182,8 @@ def run_daemon(
     port: int = DEFAULT_PORT,
     idle_seconds: float = DEFAULT_IDLE_SECONDS,
     token: str | None = None,
+    node_host: str | None = None,
+    node_port: int | None = None,
 ) -> None:
     """Bind the HTTP server and serve until idle sleep or interrupt."""
 
@@ -194,6 +197,18 @@ def run_daemon(
     )
     compat = build_compat_router(root, token=token)
     activity = _Activity(idle_seconds)
+    duplex = NodeDuplexService(
+        root,
+        host=node_host or os.getenv("SHUFU_NODE_HOST") or DEFAULT_NODE_HOST,
+        port=int(
+            node_port
+            if node_port is not None
+            else (os.getenv("SHUFU_NODE_PORT") or DEFAULT_NODE_PORT)
+        ),
+        on_activity=activity.touch,
+    )
+    duplex.start()
+    core.attach_nodes(duplex)
     server = make_server(
         host,
         int(port),
@@ -220,6 +235,7 @@ def run_daemon(
     finally:
         activity.stop()
         server.server_close()
+        duplex.stop()
         core.close()
         store.close()
         close = getattr(compat.node.memory, "close", None)
