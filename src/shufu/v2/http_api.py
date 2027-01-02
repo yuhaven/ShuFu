@@ -114,6 +114,13 @@ class FridayRequestHandler(BaseHTTPRequestHandler):
             if path == "/v2/nodes" and self.command == "GET":
                 self._json(HTTPStatus.OK, self.server.core.list_nodes())
                 return
+            if path == "/v2/pairing" and self.command == "GET":
+                self._json(HTTPStatus.OK, self.server.core.pairing_code())
+                return
+            if path.startswith("/v2/nodes/") and path.endswith("/commands") and self.command == "POST":
+                node_id = path[len("/v2/nodes/") : -len("/commands")].strip("/")
+                self._push_node_command(node_id, self._body())
+                return
             if path == "/v2/chat" and self.command == "POST":
                 self._stream_chat(self._body())
                 return
@@ -195,6 +202,18 @@ class FridayRequestHandler(BaseHTTPRequestHandler):
         if "approved" not in payload:
             raise ValueError("approved must be present")
         result = self.server.core.decide_approval(ticket_id, payload.get("approved"))
+        self._json(HTTPStatus.OK, result)
+
+    def _push_node_command(self, node_id: str, payload: dict[str, Any]) -> None:
+        if not node_id:
+            raise ValueError("node id must not be empty")
+        op = str(payload.get("op") or payload.get("command") or "").strip()
+        arguments = payload.get("args", payload.get("arguments", {}))
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise ValueError("command arguments must be an object")
+        result = self.server.core.push_node_command(node_id, op, arguments)
         self._json(HTTPStatus.OK, result)
 
     def _serve_compat(self) -> None:

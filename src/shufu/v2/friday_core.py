@@ -114,16 +114,23 @@ class FridayCore:
         *,
         memory_window: int = DEFAULT_MEMORY_WINDOW,
         l1_lease_seconds: float = DEFAULT_L1_LEASE_SECONDS,
+        nodes: Any = None,
     ) -> None:
         self.store = store
         self.models = models or ModelRouter()
         self.extensions = extensions or ExtensionManager()
         self.memory_window = max(1, int(memory_window))
         self.l1_lease_seconds = float(l1_lease_seconds)
+        self.nodes = nodes
         self._lock = threading.RLock()
         self._results: dict[str, dict[str, Any]] = {}
         self._closed = False
         self.extensions.discover()
+
+    def attach_nodes(self, nodes: Any) -> None:
+        """Attach the LAN duplex service used by pairing and command push."""
+
+        self.nodes = nodes
 
     def close(self) -> None:
         """Stop skill workers.  The caller still owns the StateStore."""
@@ -142,18 +149,38 @@ class FridayCore:
         }
 
     def list_nodes(self) -> dict[str, Any]:
-        """Return the current node view.  Duplex membership arrives in PR-06."""
+        """Return the local core plus any paired LAN nodes."""
 
-        return {
-            "nodes": [
-                {
-                    "id": "local",
-                    "role": "core",
-                    "status": "online",
-                    "transport": "http",
-                }
-            ]
-        }
+        nodes: list[dict[str, Any]] = [
+            {
+                "id": "local",
+                "role": "core",
+                "status": "online",
+                "transport": "http",
+            }
+        ]
+        if self.nodes is not None:
+            nodes.extend(self.nodes.list_nodes())
+        return {"nodes": nodes}
+
+    def pairing_code(self) -> dict[str, Any]:
+        """Return the active 6-digit offline pairing code, issuing one if needed."""
+
+        if self.nodes is None:
+            raise ValueError("node duplex service is not running")
+        return self.nodes.pairing.ensure_code()
+
+    def push_node_command(
+        self,
+        node_id: str,
+        op: str,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Queue a command for a paired LAN node and push it when online."""
+
+        if self.nodes is None:
+            raise ValueError("node duplex service is not running")
+        return self.nodes.push_command(node_id, op, arguments)
 
     def chat(
         self,
