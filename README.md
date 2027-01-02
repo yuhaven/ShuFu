@@ -1,92 +1,96 @@
-# ShuFu（鼠符）v0.4
+# ShuFu（鼠符）星期五
 
-ShuFu 是一个极简、开源的大模型运行与调用层。Windows/Linux 可以运行模型节点；Android 可以发现、调用、同步并本地运行 GGUF；ESP32 通过 ESP-IDF SDK 调用节点；Agent Lite 在严格白名单、逐次审批和显式上下文选择下使用少量宿主能力。
+ShuFu 是一个小型、可验证的开源模型运行、记忆中继和调用层。Windows 与 Linux 可以在本机运行星期五；Android 继续通过既有节点协议调用；ESP32 通过 ESP-IDF SDK 调用节点，不在 MCU 本地运行大语言模型。
 
-当前 v0.4 包含：
+当前源码仍兼容 v0.4 节点协议。新的日常入口是星期五 CLI：先 `shufu init`，然后直接说一句话。不必先手动 `shufu serve`，也不必复制内部 UUID。
 
-- 本地 CLI 与 HTTP Node；
-- 内置零依赖 `echo` runtime，便于立即运行和测试；
-- 可选 `llama-cpp-python` 本地 GGUF runtime；
-- OpenAI-compatible runtime；
-- SQLite 会话记忆；
-- Markdown/文档产物索引与跨节点导入导出；
-- 本机默认可信、局域网显式开启、可选单令牌；
-- 有界 Agent Lite、严格 JSON planner、逐次副作用审批和脱敏审计；
-- UDP 局域网节点发现；
-- 带游标的增量记忆同步，并兼容 v0.1 Bundle；
-- Android App 与可复用 AAR SDK；
-- Android SQLite 会话/产物存储；
-- Android ARM64 llama.cpp `b9722` JNI 本地推理；
-- GGUF 导入、下载和 SHA-256 校验。
-- v0.3 NDJSON 流式调用、Schema 3 分块/引用产物和双游标同步；
-- ESP-IDF Client、固定缓冲流解析与预注册 GPIO/传感器工具边界；
-- 用户显式选择的 artifact 上下文；
-- 与原始消息分离、逐来源校验的摘要记忆。
+这是开发预览。模型是否可用取决于本机是否已有 Ollama、llama-server、GGUF 或你显式配置的 OpenAI 兼容接口。没有可用模型时，CLI 会给出中文说明和下一步，不会打印 Python traceback。
 
 ## 快速开始
 
 ```powershell
 python -m pip install -e .
+shufu init
+shufu "现在室温多少"
+```
+
+`shufu init` 会准备数据目录。之后任意一句自然语言都会在需要时自动拉起本机 `shufud`，并以流式方式显示回复。
+
+记住和查看内容：
+
+```powershell
+shufu "记住晚上11点静默"
+shufu memory
+shufu memory forget 1
+```
+
+高风险动作会停在审批，不会直接执行：
+
+```powershell
+shufu "请打开台灯"
+shufu approve APR-1
+shufu reject APR-1
+```
+
+配对局域网设备：
+
+```powershell
+shufu pair
+shufu nodes
+```
+
+`shufu pair` 显示 60 秒内有效、只能使用一次的 6 位配对码。`shufu nodes` 用可读名称列出本机核心和已配对设备。
+
+检查本机环境：
+
+```powershell
+shufu doctor
+```
+
+## 模型探测顺序
+
+星期五按下面的顺序寻找可用后端，并尽量使用真 token 流式输出：
+
+1. 本机已运行的 Ollama
+2. llama-server 或本地 GGUF
+3. 你显式配置的 OpenAI 兼容远程备用接口
+
+可用环境变量包括 `SHUFU_OLLAMA_URL`、`SHUFU_LLAMA_SERVER_URL`、`SHUFU_GGUF_PATH`、`SHUFU_OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。未配置远程接口时，ShuFu 不会自行改用未授权的远程服务。
+
+## 旧命令兼容
+
+下面这些 v0.4 命令仍然可用：
+
+```powershell
 shufu doctor
 shufu run "你好，鼠符"
-```
-
-默认使用内置 runtime，因此无需模型和网络即可验证完整链路。
-
-保存模型输出为 Markdown，并加入当前会话记忆：
-
-```powershell
-shufu run "写一份项目会议纪要" --session project-a --save-output meeting.md
+shufu serve
+shufu invoke "从另一进程调用模型" --session project-a
+shufu sync --url http://192.168.1.20:7878 --token replace-me --session project-a
 shufu memory list --session project-a
 shufu memory export project-a-memory.json --session project-a
-```
-
-另一台设备或未来 Android 客户端可以导入：
-
-```powershell
 shufu memory import project-a-memory.json
-shufu run "继续完善刚才的会议纪要" --session project-a
 ```
 
-## 本地模型
-
-安装可选依赖后运行 GGUF 模型：
-
-```powershell
-python -m pip install -e ".[llama]"
-shufu run "你好" --runtime llama --model-path C:\models\model.gguf
-```
-
-## 启动节点
-
-```powershell
-shufu serve
-```
-
-默认只监听 `127.0.0.1:7878`。开放局域网必须显式执行：
+默认 `shufu serve` 只监听 `127.0.0.1:7878`。开放局域网必须显式执行：
 
 ```powershell
 shufu serve --host 0.0.0.0 --allow-lan --token "replace-me"
 ```
 
-启用 `--allow-lan` 后默认同时开启 UDP 7879 发现服务。Android App 可以自动找到该节点。
-
-调用节点：
-
-```powershell
-shufu invoke "从另一进程调用模型" --session project-a
-```
-
-使用 v0.3 双游标同步两个 ShuFu 节点：
-
-```powershell
-shufu sync --url http://192.168.1.20:7878 --token replace-me --session project-a
-```
-
-流式调用：
+流式调用旧节点：
 
 ```powershell
 shufu invoke "流式返回内容" --stream --session project-a
+```
+
+## 本地模型
+
+安装可选依赖后，旧 `run` 命令仍可直接加载 GGUF：
+
+```powershell
+python -m pip install -e ".[llama]"
+shufu run "你好" --runtime llama --model-path C:\models\model.gguf
 ```
 
 ## Agent Lite 与摘要记忆
@@ -107,11 +111,11 @@ shufu agent "根据已选文档给出下一步" --session project-a `
   --runtime openai --base-url http://127.0.0.1:11434
 ```
 
-默认 `echo` runtime 不是 JSON planner，因此 Agent 命令要求显式选择 `llama` 或 `openai` runtime。Agent HTTP transport 尚未开放，capabilities 会明确报告 `http_transport=false`。
+默认 `echo` runtime 不是 JSON planner，因此 Agent 命令要求显式选择 `llama` 或 `openai` runtime。
 
 ## ESP32
 
-ESP-IDF 组件位于 `esp32/components/shufu`，仅调用 ShuFu Node，不在 MCU 本地运行大语言模型。示例、接入方式和硬件验证边界见 [esp32/README.md](esp32/README.md)。
+ESP-IDF 组件位于 `esp32/components/shufu`，仅调用 ShuFu Node，不在 MCU 本地运行大语言模型。示例、接入方式和硬件验证边界见 [esp32/README.md](esp32/README.md)。当前固件仍走既有节点客户端路径。双向控制协议属于后续独立变更。
 
 ## Android
 
@@ -133,12 +137,18 @@ cd android
 .\gradlew.bat assembleDebug -PshufuLlamaArchive=C:\cache\llama.cpp-b9722.zip
 ```
 
-详细说明见 [android/README.md](android/README.md)。
+详细说明见 [android/README.md](android/README.md)。Android 在本阶段继续通过兼容层使用 v0.2 到 v0.4 协议。
 
 ## 测试
 
 ```powershell
 python -m unittest discover -s tests -v
+```
+
+星期五 CLI 专项：
+
+```powershell
+python -m unittest tests/test_v2_cli.py tests/test_cli_health.py tests/test_v04_cli.py -v
 ```
 
 分别运行 v0.3 / v0.4 专项：
@@ -172,4 +182,4 @@ cd android
 | v0.3 | [详细产品文档](docs/product-v0.3.md) | [设计](docs/v0.3-design.md) | [Protocol v0.3](docs/protocol-v0.3.md) | [测试报告](docs/test-report-v0.3.md) | [验证 JSON](outputs/v0.3-verification.json) |
 | v0.4 | [详细产品文档](docs/product-v0.4.md) | [设计](docs/v0.4-design.md) | [Protocol v0.4](docs/protocol-v0.4.md) | [测试报告](docs/test-report-v0.4.md) | [验证 JSON](outputs/v0.4-verification.json) |
 
-v0.1 是冻结兼容基线；当前源码版本是 v0.4，并持续提供 `/shufu/v1/*`、Schema 1，以及 v0.2/v0.3 的兼容能力。
+v0.1 是冻结兼容基线。当前源码继续提供 `/shufu/v1/*`、Schema 1，以及 v0.2/v0.3 的兼容能力。星期五 CLI 是新的默认入口，旧子命令仍走兼容路径。

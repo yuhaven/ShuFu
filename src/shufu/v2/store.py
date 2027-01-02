@@ -442,6 +442,14 @@ class StateStore:
             raise KeyError(memory_id)
         return self._memory_from_row(row)
 
+    def delete_memory(self, memory_id: str) -> MemoryRecord:
+        """Delete one memory record and return the snapshot that was removed."""
+
+        record = self.get_memory(memory_id)
+        with self._immediate() as db:
+            db.execute("DELETE FROM memory WHERE id = ?", (memory_id,))
+        return record
+
     def list_memory(
         self,
         session_id: str,
