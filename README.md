@@ -47,6 +47,14 @@ shufu nodes
 shufu doctor
 ```
 
+接入 Grok Bot 时，先打印接入文字：
+
+```powershell
+shufu paste
+```
+
+把输出整段粘贴到 Grok Bot。这段文字要求检查并安装 ShuFu、运行 `shufu init` 和 `shufu doctor`、列出已在线节点、在你确认后再配对，以及之后用 `/shufu` 或 `shufu` 开头的话调用所有已连接设备的能力。
+
 ## 模型探测顺序
 
 星期五按下面的顺序寻找可用后端，并尽量使用真 token 流式输出：
@@ -148,7 +156,7 @@ python -m unittest discover -s tests -v
 星期五 CLI 专项：
 
 ```powershell
-python -m unittest tests/test_v2_cli.py tests/test_cli_health.py tests/test_v04_cli.py -v
+python -m unittest tests/test_v2_cli.py tests/test_v2_paste.py tests/test_cli_health.py tests/test_v04_cli.py -v
 ```
 
 分别运行 v0.3 / v0.4 专项：

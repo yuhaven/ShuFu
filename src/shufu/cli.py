@@ -14,7 +14,7 @@ LEGACY_COMMANDS = frozenset(
 LEGACY_MEMORY_COMMANDS = frozenset(
     {"list", "messages", "export", "import", "add-artifact"}
 )
-V2_COMMANDS = frozenset({"init", "pair", "nodes", "approve", "reject"})
+V2_COMMANDS = frozenset({"init", "pair", "nodes", "approve", "reject", "paste"})
 
 
 def default_home() -> Path:
