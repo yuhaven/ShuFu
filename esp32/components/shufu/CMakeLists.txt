@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "src/shufu_client.c"
+        "src/shufu_duplex.c"
         "src/shufu_stream.c"
         "src/shufu_tools.c"
     INCLUDE_DIRS "include"
