@@ -32,9 +32,15 @@ from shufu.v2.types import (
 
 DEFAULT_MEMORY_WINDOW = 20
 DEFAULT_L1_LEASE_SECONDS = 300.0
+MAX_TOOL_ROUNDS = 3
+_TOOL_CALL_START = "<tool_call>"
+_TOOL_CALL_END = "</tool_call>"
 _TOOL_CALL_RE = re.compile(
     r"<tool_call>\s*(\{.*?\})\s*</tool_call>",
     re.DOTALL,
+)
+_CLAIMED_WITHOUT_RESULT = (
+    "execution already claimed; the skill will not be retried"
 )
 
 
@@ -53,6 +59,48 @@ class ToolRequest:
     name: str
     arguments: dict[str, Any]
     method: str = "call"
+
+
+class VisibleDeltaFilter:
+    """Hold back ``<tool_call>`` markup so clients only see user-facing text."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_tool = False
+
+    def feed(self, text: str) -> str:
+        self._buf += text
+        visible: list[str] = []
+        while self._buf:
+            if self._in_tool:
+                end = self._buf.find(_TOOL_CALL_END)
+                if end < 0:
+                    keep = _partial_suffix(self._buf, _TOOL_CALL_END)
+                    self._buf = self._buf[-keep:] if keep else ""
+                    break
+                self._buf = self._buf[end + len(_TOOL_CALL_END) :]
+                self._in_tool = False
+                continue
+            start = self._buf.find(_TOOL_CALL_START)
+            if start >= 0:
+                visible.append(self._buf[:start])
+                self._buf = self._buf[start + len(_TOOL_CALL_START) :]
+                self._in_tool = True
+                continue
+            hold = _partial_suffix(self._buf, _TOOL_CALL_START)
+            visible.append(self._buf[:-hold] if hold else self._buf)
+            self._buf = self._buf[-hold:] if hold else ""
+            break
+        return "".join(visible)
+
+    def flush(self) -> str:
+        if self._in_tool:
+            self._buf = ""
+            self._in_tool = False
+            return ""
+        leftover = self._buf
+        self._buf = ""
+        return leftover
 
 
 class FridayCore:
@@ -125,39 +173,25 @@ class FridayCore:
         if text.strip():
             self.store.add_raw_message(session, role="user", content=text)
 
-        collected: list[str] = []
-        if tool is None:
-            messages = self._history(session)
-            for chunk in self.models.stream_chat(messages, model=model):
-                event = self._event_from_chunk(chunk)
-                if event is None:
-                    continue
-                if event.type == "delta":
-                    collected.append(str(event.data.get("text") or ""))
-                yield event
-                if event.type == "done" and event.data.get("ok") is False:
-                    return
-            assistant = "".join(collected)
-            parsed = _parse_tool_request(assistant)
-            if parsed is not None:
-                tool = {
-                    "name": parsed.name,
-                    "arguments": parsed.arguments,
-                    "method": parsed.method,
-                }
-            elif assistant:
-                self.store.add_raw_message(session, role="assistant", content=assistant)
-                yield ChatEvent("done", {"ok": True, "session_id": session})
+        request: ToolRequest | None = None
+        if tool is not None:
+            request = _coerce_tool_request(tool)
+        else:
+            raw, failed = yield from self._stream_model(session, model=model)
+            if failed:
                 return
-            else:
+            request = _parse_tool_request(raw)
+            visible = _strip_tool_markup(raw)
+            if request is None:
+                if visible:
+                    self.store.add_raw_message(session, role="assistant", content=visible)
                 yield ChatEvent("done", {"ok": True, "session_id": session})
                 return
 
-        request = _coerce_tool_request(tool)
-        yield from self._run_tool(session, request)
+        yield from self._run_tool(session, request, model=model, follow_up=True)
 
     def decide_approval(self, ticket_id: str, approved: object) -> dict[str, Any]:
-        """Approve or reject a ticket.  A repeated approval executes once."""
+        """Approve or reject a ticket.  A claimed ticket never runs twice."""
 
         if approved is not True and approved is not False:
             raise InvalidApprovalError("approval decision must be the boolean True or False")
@@ -171,22 +205,19 @@ class FridayCore:
                     "tool_name": ticket.tool_name,
                 }
             if ticket.status is ApprovalStatus.EXECUTED:
-                cached = self._results.get(ticket.id)
-                payload = {
-                    "id": ticket.id,
-                    "status": ticket.status.value,
-                    "executed": False,
-                    "tool_name": ticket.tool_name,
-                }
-                if cached is not None:
-                    payload["result"] = cached
-                return payload
+                return self._claimed_result(ticket)
             if ticket.status is not ApprovalStatus.APPROVED:
                 raise IllegalTransitionError(
                     f"ticket {ticket.id} is {ticket.status.value} and cannot execute"
                 )
-            result = self._invoke_skill(ticket.tool_name, "call", ticket.arguments)
-            executed = self.store.mark_executed(ticket.id)
+            claimed = self.store.mark_executed(ticket.id)
+            try:
+                result = self._invoke_skill(ticket.tool_name, "call", ticket.arguments)
+            except Exception as exc:  # Claim is durable; do not retry the side effect.
+                result = {
+                    "ok": False,
+                    "error": {"code": "invoke_failed", "message": str(exc)},
+                }
             self._results[ticket.id] = result
             if ticket.session_id:
                 self.store.add_raw_message(
@@ -197,12 +228,46 @@ class FridayCore:
                     ),
                 )
             return {
-                "id": executed.id,
-                "status": executed.status.value,
+                "id": claimed.id,
+                "status": claimed.status.value,
                 "executed": True,
-                "tool_name": executed.tool_name,
+                "tool_name": claimed.tool_name,
                 "result": result,
             }
+
+    def _claimed_result(self, ticket: ApprovalTicket) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "id": ticket.id,
+            "status": ticket.status.value,
+            "executed": False,
+            "tool_name": ticket.tool_name,
+            "retry": False,
+        }
+        cached = self._results.get(ticket.id)
+        if cached is not None:
+            payload["result"] = cached
+            return payload
+        recovered = self._result_from_memory(ticket)
+        if recovered is not None:
+            payload["result"] = recovered
+            return payload
+        payload["detail"] = _CLAIMED_WITHOUT_RESULT
+        return payload
+
+    def _result_from_memory(self, ticket: ApprovalTicket) -> dict[str, Any] | None:
+        if not ticket.session_id:
+            return None
+        for record in reversed(self.store.list_memory(ticket.session_id, layer="raw_message", limit=1000)):
+            if record.role != "tool":
+                continue
+            try:
+                payload = json.loads(record.content)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict) and payload.get("ticket_id") == ticket.id:
+                result = payload.get("result")
+                return result if isinstance(result, dict) else None
+        return None
 
     def _history(self, session_id: str) -> list[dict[str, str]]:
         records = self.store.list_memory(session_id, layer="raw_message", limit=self.memory_window)
@@ -214,19 +279,45 @@ class FridayCore:
             messages.append({"role": role, "content": record.content})
         return messages
 
-    def _event_from_chunk(self, chunk: StreamChunk) -> ChatEvent | None:
-        if chunk.type == DELTA and chunk.delta:
-            return ChatEvent("delta", {"text": chunk.delta})
-        if chunk.type == ERROR:
-            return ChatEvent(
-                "done",
-                {"ok": False, "error": chunk.error or "model stream failed"},
-            )
-        if chunk.type == DONE:
-            return None
-        return None
+    def _stream_model(
+        self,
+        session_id: str,
+        *,
+        model: str | None,
+    ) -> Iterator[ChatEvent]:
+        collected: list[str] = []
+        visible_filter = VisibleDeltaFilter()
+        failed = False
+        for chunk in self.models.stream_chat(self._history(session_id), model=model):
+            if chunk.type == DELTA and chunk.delta:
+                collected.append(chunk.delta)
+                visible = visible_filter.feed(chunk.delta)
+                if visible:
+                    yield ChatEvent("delta", {"text": visible})
+                continue
+            if chunk.type == ERROR:
+                yield ChatEvent(
+                    "done",
+                    {"ok": False, "error": chunk.error or "model stream failed"},
+                )
+                failed = True
+                break
+            if chunk.type == DONE:
+                continue
+        leftover = visible_filter.flush()
+        if leftover:
+            yield ChatEvent("delta", {"text": leftover})
+        return "".join(collected), failed
 
-    def _run_tool(self, session_id: str, request: ToolRequest) -> Iterator[ChatEvent]:
+    def _run_tool(
+        self,
+        session_id: str,
+        request: ToolRequest,
+        *,
+        model: str | None,
+        follow_up: bool,
+        rounds: int = 0,
+    ) -> Iterator[ChatEvent]:
         manifest = self._manifest(request.name)
         if manifest is None:
             yield ChatEvent(
@@ -251,17 +342,13 @@ class FridayCore:
                 role="tool",
                 content=canonical_json({"tool": request.name, "result": result}),
             )
+            if follow_up and rounds < MAX_TOOL_ROUNDS:
+                yield from self._follow_up(session_id, model=model, rounds=rounds + 1)
+                return
             yield ChatEvent("done", {"ok": bool(result.get("ok", True)), "session_id": session_id})
             return
 
-        ticket = self.store.create_or_get_ticket(
-            _ticket_key(session_id, request),
-            tool_name=request.name,
-            arguments=request.arguments,
-            risk_level=risk,
-            session_id=session_id,
-            description=manifest.description or f"{risk.value} skill {request.name}",
-        )
+        ticket = self._pending_or_create_ticket(session_id, request, manifest, risk)
         yield ChatEvent(
             "approval_pending",
             {
@@ -281,6 +368,64 @@ class FridayCore:
                 "approval_pending": ticket.id,
             },
         )
+
+    def _follow_up(
+        self,
+        session_id: str,
+        *,
+        model: str | None,
+        rounds: int,
+    ) -> Iterator[ChatEvent]:
+        raw, failed = yield from self._stream_model(session_id, model=model)
+        if failed:
+            return
+        request = _parse_tool_request(raw)
+        visible = _strip_tool_markup(raw)
+        if request is None:
+            if visible:
+                self.store.add_raw_message(session_id, role="assistant", content=visible)
+            yield ChatEvent("done", {"ok": True, "session_id": session_id})
+            return
+        yield from self._run_tool(
+            session_id,
+            request,
+            model=model,
+            follow_up=True,
+            rounds=rounds,
+        )
+
+    def _pending_or_create_ticket(
+        self,
+        session_id: str,
+        request: ToolRequest,
+        manifest: SkillManifest,
+        risk: RiskLevel,
+    ) -> ApprovalTicket:
+        with self._lock:
+            existing = self._find_pending_ticket(session_id, request)
+            if existing is not None:
+                return existing
+            return self.store.create_or_get_ticket(
+                _new_ticket_key(session_id, request),
+                tool_name=request.name,
+                arguments=request.arguments,
+                risk_level=risk,
+                session_id=session_id,
+                description=manifest.description or f"{risk.value} skill {request.name}",
+            )
+
+    def _find_pending_ticket(self, session_id: str, request: ToolRequest) -> ApprovalTicket | None:
+        wanted_args = canonical_json(request.arguments)
+        for ticket in self.store.list_tickets(status=ApprovalStatus.PENDING):
+            fresh = self.store.get_ticket(ticket.id)
+            if fresh.status is not ApprovalStatus.PENDING:
+                continue
+            if fresh.session_id != session_id or fresh.tool_name != request.name:
+                continue
+            if canonical_json(fresh.arguments) != wanted_args:
+                continue
+            return fresh
+        return None
 
     def _manifest(self, name: str) -> SkillManifest | None:
         manifests = {item.name: item for item in self.extensions.discover()}
@@ -303,7 +448,7 @@ def default_skills_dir(home: str | Path) -> Path:
     return Path(home) / "skills"
 
 
-def _ticket_key(session_id: str, request: ToolRequest) -> str:
+def _new_ticket_key(session_id: str, request: ToolRequest) -> str:
     return f"{session_id}:{request.name}:{canonical_json(request.arguments)}:{uuid.uuid4()}"
 
 
@@ -340,6 +485,18 @@ def _parse_tool_request(text: str) -> ToolRequest | None:
         return _coerce_tool_request(payload)
     except ValueError:
         return None
+
+
+def _strip_tool_markup(text: str) -> str:
+    return _TOOL_CALL_RE.sub("", text).strip()
+
+
+def _partial_suffix(text: str, token: str) -> int:
+    max_hold = min(len(text), len(token) - 1)
+    for size in range(max_hold, 0, -1):
+        if token.startswith(text[-size:]):
+            return size
+    return 0
 
 
 def ticket_public_dict(ticket: ApprovalTicket) -> dict[str, Any]:

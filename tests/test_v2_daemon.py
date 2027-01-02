@@ -65,15 +65,23 @@ SKILL_WORKER = textwrap.dedent(
 
 
 class ScriptedRouter:
-    def __init__(self, deltas: list[str], error: str | None = None) -> None:
-        self.deltas = deltas
+    def __init__(
+        self,
+        deltas: list[str] | None = None,
+        error: str | None = None,
+        turns: list[list[str]] | None = None,
+    ) -> None:
+        self.turns = turns if turns is not None else [list(deltas or [])]
         self.error = error
+        self.calls: list[list[dict]] = []
 
     def stream_chat(self, messages, model=None):
+        self.calls.append([dict(item) for item in messages])
         if self.error:
             yield StreamChunk(type="error", error=self.error)
             return
-        for delta in self.deltas:
+        index = min(len(self.calls) - 1, len(self.turns) - 1)
+        for delta in self.turns[index]:
             yield StreamChunk(type=DELTA, delta=delta)
         yield StreamChunk(type=DONE)
 
@@ -225,9 +233,15 @@ class V2DaemonUnitTests(unittest.TestCase):
                 },
             )
             events = _parse_sse(body)
-            self.assertEqual([name for name, _ in events], ["tool", "done"])
+            names = [name for name, _ in events]
+            self.assertEqual(names[0], "tool")
+            self.assertEqual(names[-1], "done")
+            self.assertIn("delta", names)
             self.assertTrue(events[0][1]["ok"])
             self.assertEqual(counter.read_text(encoding="utf-8"), "1")
+            follow_up = "".join(item[1].get("text", "") for item in events if item[0] == "delta")
+            self.assertEqual(follow_up, "hello world")
+            self.assertNotIn("<tool_call>", follow_up)
         finally:
             server.close()
 
@@ -252,6 +266,7 @@ class V2DaemonUnitTests(unittest.TestCase):
             )
             events = _parse_sse(body)
             self.assertEqual(events[0][0], "tool")
+            self.assertEqual(events[-1][0], "done")
             self.assertEqual(counter.read_text(encoding="utf-8"), "1")
         finally:
             server.close()
@@ -324,9 +339,124 @@ class V2DaemonUnitTests(unittest.TestCase):
                 {"input": "please"},
             )
             events = _parse_sse(body)
-            self.assertEqual(events[0][0], "delta")
-            self.assertEqual(events[1][0], "approval_pending")
-            self.assertEqual(events[2][0], "done")
+            visible = "".join(item[1].get("text", "") for item in events if item[0] == "delta")
+            self.assertNotIn("<tool_call>", visible)
+            self.assertEqual([name for name, _ in events if name != "delta"], ["approval_pending", "done"])
+        finally:
+            server.close()
+
+    def test_repeated_pending_l2_reuses_ticket_until_terminal(self) -> None:
+        _write_skill(self.home / "skills", "desk.lamp", "L2")
+        server = InProcessServer(self.home)
+        payload = {
+            "session_id": "reuse",
+            "input": "lamp",
+            "tool": {"name": "desk.lamp", "arguments": {"on": True}},
+        }
+        try:
+            _, _, first = _request("POST", server.base + "/v2/chat", payload)
+            _, _, second = _request("POST", server.base + "/v2/chat", payload)
+            first_id = _parse_sse(first)[0][1]["id"]
+            second_id = _parse_sse(second)[0][1]["id"]
+            self.assertEqual(first_id, second_id)
+
+            _request(
+                "POST",
+                server.base + f"/v2/approvals/{first_id}",
+                {"approved": True},
+            )
+            _, _, third = _request("POST", server.base + "/v2/chat", payload)
+            third_id = _parse_sse(third)[0][1]["id"]
+            self.assertNotEqual(third_id, first_id)
+            self.assertEqual(_parse_sse(third)[0][1]["status"], "PENDING")
+        finally:
+            server.close()
+
+    def test_crash_window_does_not_retry_claimed_skill(self) -> None:
+        counter = _write_skill(self.home / "skills", "desk.lamp", "L2")
+        server = InProcessServer(self.home)
+        try:
+            _, _, body = _request(
+                "POST",
+                server.base + "/v2/chat",
+                {
+                    "session_id": "crash",
+                    "input": "lamp",
+                    "tool": {"name": "desk.lamp", "arguments": {"on": True}},
+                },
+            )
+            ticket_id = _parse_sse(body)[0][1]["id"]
+            server.core.store.approve_ticket(ticket_id, True)
+            server.core.store.mark_executed(ticket_id)
+            status, _, raw = _request(
+                "POST",
+                server.base + f"/v2/approvals/{ticket_id}",
+                {"approved": True},
+            )
+            payload = json.loads(raw)
+            self.assertEqual(status, 200)
+            self.assertFalse(payload["executed"])
+            self.assertFalse(payload["retry"])
+            self.assertEqual(payload["status"], "EXECUTED")
+            self.assertIn("will not be retried", payload["detail"])
+            self.assertFalse(counter.exists())
+        finally:
+            server.close()
+
+    def test_l0_model_tool_call_hides_markup_and_streams_follow_up(self) -> None:
+        counter = _write_skill(self.home / "skills", "clock.now", "L0")
+        markup = '<tool_call>{"name":"clock.now","arguments":{"tz":"utc"}}</tool_call>'
+        router = ScriptedRouter(turns=[[markup], ["It is ", "noon."]])
+        server = InProcessServer(self.home, router)
+        try:
+            _, _, body = _request(
+                "POST",
+                server.base + "/v2/chat",
+                {"session_id": "l0-follow", "input": "time?"},
+            )
+            events = _parse_sse(body)
+            visible = "".join(item[1].get("text", "") for item in events if item[0] == "delta")
+            self.assertNotIn("<tool_call>", visible)
+            self.assertEqual(visible, "It is noon.")
+            self.assertEqual(events[0][0], "tool")
+            self.assertEqual(counter.read_text(encoding="utf-8"), "1")
+            self.assertGreaterEqual(len(router.calls), 2)
+            tool_messages = [item for item in router.calls[1] if item.get("role") == "tool"]
+            self.assertTrue(tool_messages)
+        finally:
+            server.close()
+
+    def test_next_chat_turn_sees_approved_tool_result(self) -> None:
+        _write_skill(self.home / "skills", "desk.lamp", "L2")
+        router = ScriptedRouter(turns=[["ack"]])
+        server = InProcessServer(self.home, router)
+        try:
+            _, _, body = _request(
+                "POST",
+                server.base + "/v2/chat",
+                {
+                    "session_id": "after-approve",
+                    "input": "lamp",
+                    "tool": {"name": "desk.lamp", "arguments": {"on": True}},
+                },
+            )
+            ticket_id = _parse_sse(body)[0][1]["id"]
+            _request(
+                "POST",
+                server.base + f"/v2/approvals/{ticket_id}",
+                {"approved": True},
+            )
+            _, _, follow = _request(
+                "POST",
+                server.base + "/v2/chat",
+                {"session_id": "after-approve", "input": "did it work?"},
+            )
+            events = _parse_sse(follow)
+            self.assertEqual(events[0][1]["text"], "ack")
+            roles = [item.get("role") for item in router.calls[-1]]
+            self.assertIn("tool", roles)
+            tool_blob = next(item["content"] for item in router.calls[-1] if item.get("role") == "tool")
+            self.assertIn(ticket_id, tool_blob)
         finally:
             server.close()
 
